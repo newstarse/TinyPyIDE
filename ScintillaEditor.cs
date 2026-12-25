@@ -17,6 +17,9 @@ namespace TinyPyIDE
         private readonly FunctionSignatureConfig config;
         private readonly List<string> defaultCompletions;
         private readonly CompletMember completionHelper;
+        private readonly PythonSyntaxChecker syntaxChecker = new();
+        private const int SyntaxErrorIndicator = 8;
+        private const int SyntaxErrorMarker = 1;
         // 静态：确保 Lexilla 动态库只加载一次
         private static bool s_lexerLoaded = false;
         private static string? s_loadedLexerPath = null;
@@ -47,6 +50,7 @@ namespace TinyPyIDE
             if (FunctionSignatureConfig.PythonBuiltins != null) defaultCompletions.AddRange(FunctionSignatureConfig.PythonBuiltins);
 
             InitializeScintilla();
+            InitializeSyntaxErrorMarkers();
             scintilla.CharAdded += Scintilla_CharAdded;
             scintilla.TextChanged += Scintilla_TextChanged;
             scintilla.KeyDown += Scintilla_KeyDown;
@@ -65,6 +69,45 @@ namespace TinyPyIDE
                 var f = this.FindForm() as Form1;
                 f?.NotifyEditorGotFocus("editor");
             };
+        }
+
+        private void InitializeSyntaxErrorMarkers()
+        {
+            scintilla.Indicators[SyntaxErrorIndicator].Style = IndicatorStyle.Squiggle;
+            scintilla.Indicators[SyntaxErrorIndicator].ForeColor = Color.Red;
+            scintilla.Indicators[SyntaxErrorIndicator].Under = true;
+
+            scintilla.Markers[SyntaxErrorMarker].Symbol = MarkerSymbol.Circle;
+            scintilla.Markers[SyntaxErrorMarker].SetBackColor(Color.Red);
+            scintilla.Markers[SyntaxErrorMarker].SetForeColor(Color.Red);
+            scintilla.Margins[1].Width = 16;
+        }
+
+        public void ClearSyntaxErrors()
+        {
+            scintilla.IndicatorCurrent = SyntaxErrorIndicator;
+            scintilla.IndicatorClearRange(0, scintilla.TextLength);
+            scintilla.MarkerDeleteAll(SyntaxErrorMarker);
+        }
+
+        public PythonSyntaxError? CheckSyntax()
+        {
+            ClearSyntaxErrors();
+            var error = syntaxChecker.Check(scintilla.Text ?? string.Empty);
+            if (error == null) return null;
+
+            int lineIndex = Math.Clamp(error.Line - 1, 0, Math.Max(0, scintilla.Lines.Count - 1));
+            Line line = scintilla.Lines[lineIndex];
+            int lineLength = Math.Max(0, line.Text.TrimEnd('\r', '\n').Length);
+            int lastCharacterColumn = Math.Max(0, lineLength - 1);
+            int startColumn = Math.Clamp(error.Column - 1, 0, lastCharacterColumn);
+            int requestedEndColumn = Math.Max(error.EndColumn - 1, startColumn + 1);
+            int endColumn = Math.Min(requestedEndColumn, Math.Max(startColumn + 1, lineLength));
+
+            scintilla.IndicatorCurrent = SyntaxErrorIndicator;
+            scintilla.IndicatorFillRange(line.Position + startColumn, Math.Max(1, endColumn - startColumn));
+            line.MarkerAdd(SyntaxErrorMarker);
+            return error;
         }
 
         private void Scintilla_TextChanged(object? sender, EventArgs e)
@@ -91,6 +134,11 @@ namespace TinyPyIDE
         // 处理 KeyDown事件，主要用于阻止某些默认行为或自定义输入处理
         private void Scintilla_KeyDown(object? sender, KeyEventArgs e)
         {
+            if ((e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) && !e.Control && !e.Alt)
+            {
+                CheckSyntax();
+            }
+
             //如果用户按下了ctrl+#，则为选中的行添加或删除注释符号
             //if (e.KeyCode == (Keys.Control | Keys.Shift | Keys.D3))
             if (e.Control && e.KeyCode == Keys.D3)
@@ -458,7 +506,9 @@ namespace TinyPyIDE
             char ch = (char)e.Char;
             if (ch == '\n')
             {
-                if (HandleNewLineIndent()) return;
+                HandleNewLineIndent();
+                CheckSyntax();
+                return;
             }
 
             if (ch == '(' || ch == '[' || ch == '"' || ch == '\'' || ch == '{')
